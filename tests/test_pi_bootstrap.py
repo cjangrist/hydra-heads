@@ -32,9 +32,14 @@ class PiBootstrapTests(unittest.TestCase):
     def test_linux_retains_native_setsid(self):
         text = SCRIPT.read_text()
         function = text[text.index('install_command_for() {'):text.index('# ── Shell startup file protection')]
-        result = subprocess.run(['/bin/bash', '-c', function + '\ninstall_command_for pi'],
-                                text=True, capture_output=True, check=True)
-        self.assertIn('| setsid sh', result.stdout)
+        with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as directory:
+            home = Path(directory)
+            # Force the Linux branch by exposing a setsid stub; macOS ships none.
+            (home / 'setsid').symlink_to('/usr/bin/true')
+            selection = subprocess.run(['/bin/bash', '-c', 'unset BASH_ENV; PATH="$TEST_PATH"; ' + function + '\ninstall_command_for pi'],
+                                       env=dict(os.environ, TEST_PATH=str(home), BASH_ENV='/dev/null'), text=True,
+                                       capture_output=True, check=True).stdout.strip()
+            self.assertIn('| setsid sh', selection)
 
 
 if __name__ == '__main__':
