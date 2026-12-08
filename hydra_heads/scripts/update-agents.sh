@@ -34,11 +34,21 @@ set -eo pipefail
 #
 # Edit these if your install sources differ.
 
+# goose's built-in self-updater is broken: since 1.60.0, `goose update` panics
+# while verifying the release attestation (aaif-goose/goose#13643 — goose-cli
+# builds sigstore-verify with default-features = false, so sigstore-crypto 0.16
+# ships no CryptoProvider and default_provider() panics). The panic happens in
+# the running binary, so a 1.60.x goose can never update itself and must be
+# reinstalled by hand. Both the update and first-install paths therefore run the
+# vendor installer, which downloads the same stable artifact and replaces
+# ~/.local/bin/goose in place.
+GOOSE_INSTALL_CMD='curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash'
+
 PROVIDER_DEFS="\
 agy|custom|agy update
 claude|custom|claude update
 codex|custom|codex update
-goose|custom|goose update
+goose|custom|${GOOSE_INSTALL_CMD}
 grok|custom|grok update
 kilo|custom|kilo upgrade
 kimi|custom|kimi update
@@ -148,7 +158,7 @@ install_command_for() {
         agy)      echo 'curl -fsSL https://antigravity.google/cli/install.sh | bash' ;;
         claude)   echo 'curl -fsSL https://claude.ai/install.sh | bash' ;;
         codex)    echo 'curl -fsSL https://chatgpt.com/codex/install.sh | sh' ;;
-        goose)    echo 'curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash' ;;
+        goose)    echo "$GOOSE_INSTALL_CMD" ;;
         grok)     echo 'curl -fsSL https://x.ai/cli/install.sh | bash' ;;
         kilo)     echo 'npm install -g @kilocode/cli' ;;
         kimi)     echo 'npm install -g @moonshot-ai/kimi-code' ;;
