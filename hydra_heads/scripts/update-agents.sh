@@ -43,11 +43,16 @@ set -eo pipefail
 # vendor installer, which downloads the same stable artifact and replaces
 # ~/.local/bin/goose in place.
 GOOSE_INSTALL_CMD='curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash'
+CODEX_UPDATE_CMD='codex update'
+if [ "$(uname -s)" = Darwin ]; then
+    GOOSE_INSTALL_CMD=install_goose_from_release
+    CODEX_UPDATE_CMD=install_codex_npm
+fi
 
 PROVIDER_DEFS="\
 agy|custom|agy update
 claude|custom|claude update
-codex|custom|codex update
+codex|custom|${CODEX_UPDATE_CMD}
 goose|custom|${GOOSE_INSTALL_CMD}
 grok|custom|grok update
 kilo|custom|kilo upgrade
@@ -157,7 +162,7 @@ install_command_for() {
     case "$1" in
         agy)      echo 'curl -fsSL https://antigravity.google/cli/install.sh | bash' ;;
         claude)   echo 'curl -fsSL https://claude.ai/install.sh | bash' ;;
-        codex)    echo 'curl -fsSL https://chatgpt.com/codex/install.sh | sh' ;;
+        codex)    if [ "$(uname -s)" = Darwin ]; then echo install_codex_npm; else echo 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'; fi ;;
         goose)    echo "$GOOSE_INSTALL_CMD" ;;
         grok)     echo 'curl -fsSL https://x.ai/cli/install.sh | bash' ;;
         kilo)     echo 'npm install -g @kilocode/cli' ;;
@@ -174,6 +179,73 @@ install_command_for() {
             ;;
         *)        echo "" ;;
     esac
+}
+
+install_codex_npm() {
+    local previous="$HOME/.local/bin/codex" archive_dir
+    npm install -g --no-audit --no-fund @openai/codex@latest || return
+    local npm_codex
+    npm_codex="$(npm prefix -g)/bin/codex"
+    if [ ! -e "$npm_codex" ] && [ ! -L "$npm_codex" ]; then
+        log_fail "npm completed without installing codex"
+        return 1
+    fi
+    if [ "$previous" != "$npm_codex" ] && { [ -e "$previous" ] || [ -L "$previous" ]; }; then
+        archive_dir="$HOME/trash/$(date -u +%Y%m%dT%H%M%SZ)_previous_codex_binary"
+        mkdir -p "$archive_dir"
+        mv "$previous" "$archive_dir/"
+    fi
+}
+
+install_goose_from_release() {
+    local asset metadata digest url cache_dir archive installed_digest staging archive_dir transfer_status
+    case "$(uname -m)" in
+        arm64) asset=goose-aarch64-apple-darwin.tar.bz2 ;;
+        x86_64) asset=goose-x86_64-apple-darwin.tar.bz2 ;;
+        *) log_fail "unsupported macOS Goose architecture: $(uname -m)"; return 1 ;;
+    esac
+    metadata=$(curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+        https://api.github.com/repos/aaif-goose/goose/releases/tags/stable) || return
+    digest=$(printf '%s' "$metadata" | jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .digest') || return
+    url=$(printf '%s' "$metadata" | jq -er --arg asset "$asset" '.assets[] | select(.name == $asset) | .browser_download_url') || return
+    [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { log_fail "missing Goose release digest"; return 1; }
+    cache_dir="$HOME/.cache/hydra-heads/downloads"
+    mkdir -p "$cache_dir" "$HOME/.local/bin" "$HOME/trash"
+    archive="$cache_dir/${digest#sha256:}-$asset"
+    installed_digest=$(cat "$cache_dir/installed-goose.sha256" 2>/dev/null || true)
+    if [ -x "$HOME/.local/bin/goose" ] && [ "$installed_digest" = "${digest#sha256:}" ]; then return 0; fi
+    if [ -f "$HOME/$asset" ] && [ ! -e "$archive" ]; then mv "$HOME/$asset" "$archive"; fi
+    if [ ! -f "$archive" ] || [ "$(shasum -a 256 "$archive" | cut -d' ' -f1)" != "${digest#sha256:}" ]; then
+        transfer_status=0
+        curl --fail --silent --show-error --location --retry 8 --retry-all-errors --continue-at - \
+            --output "$archive" "$url" || transfer_status=$?
+        if [ "$transfer_status" -eq 33 ]; then
+            archive_dir="$HOME/trash/$(date -u +%Y%m%dT%H%M%SZ)_invalid_goose_download"
+            mkdir -p "$archive_dir"
+            mv "$archive" "$archive_dir/"
+            transfer_status=0
+            curl --fail --silent --show-error --location --retry 8 --retry-all-errors \
+                --output "$archive" "$url" || transfer_status=$?
+        fi
+        if [ "$transfer_status" -ne 0 ]; then log_fail "Goose download stopped (curl $transfer_status); resume on the next run"; return 1; fi
+    fi
+    if [ "$(shasum -a 256 "$archive" | cut -d' ' -f1)" != "${digest#sha256:}" ]; then
+        archive_dir="$HOME/trash/$(date -u +%Y%m%dT%H%M%SZ)_invalid_goose_download"
+        mkdir -p "$archive_dir"
+        mv "$archive" "$archive_dir/"
+        log_fail "Goose checksum mismatch"
+        return 1
+    fi
+    tar -xjf "$archive" -C "$cache_dir" ./goose || return
+    staging="$HOME/.local/bin/.goose.new.$$"
+    install -m 0755 "$cache_dir/goose" "$staging" || return
+    if [ -e "$HOME/.local/bin/goose" ]; then
+        archive_dir="$HOME/trash/$(date -u +%Y%m%dT%H%M%SZ)_previous_goose_binary"
+        mkdir -p "$archive_dir"
+        mv "$HOME/.local/bin/goose" "$archive_dir/" || return
+    fi
+    mv "$staging" "$HOME/.local/bin/goose" || return
+    printf '%s\n' "${digest#sha256:}" > "$cache_dir/installed-goose.sha256"
 }
 
 # ── Shell startup file protection ────────────────────────────────────────────
