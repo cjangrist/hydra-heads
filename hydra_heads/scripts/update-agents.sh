@@ -44,14 +44,16 @@ set -eo pipefail
 # ~/.local/bin/goose in place.
 GOOSE_INSTALL_CMD='curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash'
 CODEX_UPDATE_CMD='codex update'
+CLAUDE_UPDATE_CMD='claude update'
 if [ "$(uname -s)" = Darwin ]; then
     GOOSE_INSTALL_CMD=install_goose_from_release
     CODEX_UPDATE_CMD=install_codex_npm
+    CLAUDE_UPDATE_CMD=install_claude_from_release
 fi
 
 PROVIDER_DEFS="\
 agy|custom|agy update
-claude|custom|claude update
+claude|custom|${CLAUDE_UPDATE_CMD}
 codex|custom|${CODEX_UPDATE_CMD}
 goose|custom|${GOOSE_INSTALL_CMD}
 grok|custom|grok update
@@ -161,7 +163,7 @@ all_provider_names() {
 install_command_for() {
     case "$1" in
         agy)      echo 'curl -fsSL https://antigravity.google/cli/install.sh | bash' ;;
-        claude)   echo 'curl -fsSL https://claude.ai/install.sh | bash' ;;
+        claude)   if [ "$(uname -s)" = Darwin ]; then echo install_claude_from_release; else echo 'curl -fsSL https://claude.ai/install.sh | bash'; fi ;;
         codex)    if [ "$(uname -s)" = Darwin ]; then echo install_codex_npm; else echo 'curl -fsSL https://chatgpt.com/codex/install.sh | sh'; fi ;;
         goose)    echo "$GOOSE_INSTALL_CMD" ;;
         grok)     echo 'curl -fsSL https://x.ai/cli/install.sh | bash' ;;
@@ -195,6 +197,67 @@ install_codex_npm() {
         mkdir -p "$archive_dir"
         mv "$previous" "$archive_dir/"
     fi
+}
+
+install_claude_from_release() {
+    local base version platform manifest compressed_manifest checksum compressed_checksum size
+    local download_dir archive binary staging archive_dir transfer_status current_version
+    base=https://downloads.claude.ai/claude-code-releases
+    case "$(uname -m)" in
+        arm64) platform=darwin-arm64 ;;
+        x86_64) platform=darwin-x64 ;;
+        *) log_fail "unsupported macOS Claude architecture: $(uname -m)"; return 1 ;;
+    esac
+    version=$(curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+        --connect-timeout 20 --max-time 120 "$base/latest") || return
+    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { log_fail "invalid Claude release version"; return 1; }
+    current_version=$(claude --version 2>/dev/null | awk '{print $1}' || true)
+    [ "$current_version" != "$version" ] || return 0
+    manifest=$(curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+        --connect-timeout 20 --max-time 120 "$base/$version/manifest.json") || return
+    compressed_manifest=$(curl --fail --silent --show-error --location --retry 5 --retry-all-errors \
+        --connect-timeout 20 --max-time 120 "$base/$version/manifest.zst.json") || return
+    checksum=$(printf '%s' "$manifest" | jq -er --arg platform "$platform" '.platforms[$platform].checksum') || return
+    compressed_checksum=$(printf '%s' "$compressed_manifest" | jq -er --arg platform "$platform" '.platforms[$platform].checksum') || return
+    size=$(printf '%s' "$manifest" | jq -er --arg platform "$platform" '.platforms[$platform].size') || return
+    [[ "$checksum" =~ ^[a-f0-9]{64}$ && "$compressed_checksum" =~ ^[a-f0-9]{64}$ && "$size" =~ ^[1-9][0-9]*$ ]] || {
+        log_fail "invalid Claude release manifest"; return 1;
+    }
+    command -v zstd >/dev/null 2>&1 || { log_fail "zstd is required for Claude on macOS"; return 1; }
+    download_dir="$HOME/.claude/downloads"
+    mkdir -p "$download_dir" "$HOME/trash"
+    archive="$download_dir/claude-$version-$platform.zst"
+    binary="$download_dir/claude-$version-$platform"
+    if [ ! -f "$archive" ] || [ "$(shasum -a 256 "$archive" | cut -d' ' -f1)" != "$compressed_checksum" ]; then
+        transfer_status=0
+        curl --fail --silent --show-error --location --retry 8 --retry-all-errors \
+            --connect-timeout 20 --speed-limit 1024 --speed-time 120 --max-time 1200 \
+            --continue-at - --output "$archive" "$base/$version/$platform/claude.zst" || transfer_status=$?
+        if [ "$transfer_status" -eq 33 ]; then
+            archive_dir="$HOME/trash/$(date -u +%Y%m%dT%H%M%SZ)_invalid_claude_download"
+            mkdir -p "$archive_dir"
+            mv "$archive" "$archive_dir/"
+            log_fail "Claude server refused the resumed download; retry from the beginning next run"
+            return 1
+        fi
+        if [ "$transfer_status" -ne 0 ]; then log_fail "Claude download stopped (curl $transfer_status); resume on the next run"; return 1; fi
+    fi
+    if [ "$(shasum -a 256 "$archive" | cut -d' ' -f1)" != "$compressed_checksum" ]; then
+        log_fail "Claude compressed archive checksum mismatch"
+        return 1
+    fi
+    staging="$binary.assembling.$$"
+    zstd -d -q -c "$archive" > "$staging" || return
+    perl -e 'truncate($ARGV[0], $ARGV[1]) or die $!' "$staging" "$size" || return
+    if [ "$(shasum -a 256 "$staging" | cut -d' ' -f1)" != "$checksum" ]; then
+        log_fail "Claude executable checksum mismatch"
+        return 1
+    fi
+    chmod 755 "$staging"
+    mv "$staging" "$binary"
+    (cd "$download_dir" && "$binary" install "$version") || return
+    current_version=$(claude --version 2>/dev/null | awk '{print $1}' || true)
+    [ "$current_version" = "$version" ] || { log_fail "Claude installer did not activate version $version"; return 1; }
 }
 
 install_goose_from_release() {
